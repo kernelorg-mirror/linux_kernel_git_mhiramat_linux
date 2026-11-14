@@ -1,0 +1,216 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# description: event trigger - test wprobe trigger
+# requires: dynamic_events "w[:[<group>/][<event>]] [r|w|rw]@<addr>[:<len>]":README "f[:[<group>/][<event>]] <func-name>[%return] [<args>]":README events/sched/sched_process_fork/trigger "set_wprobe:<wprobe-event>":README
+
+fail() { #msg
+  echo "$1"
+  exit_fail
+}
+
+rmmod trace-events-sample ||:
+if ! modprobe trace-events-sample ; then
+  echo "No trace-events sample module - please make CONFIG_SAMPLE_TRACE_EVENTS=m"
+  exit_unresolved
+fi
+
+cleanup_wprobe_triggers() {
+  if [ -d instances/wprobe_test ]; then
+    echo 0 > instances/wprobe_test/events/enable 2>/dev/null || true
+    rmdir instances/wprobe_test 2>/dev/null || true
+  fi
+  if [ -f events/wprobes/watch/trigger ]; then
+    reset_trigger_file events/wprobes/watch/trigger || true
+  fi
+  if [ -f events/fprobes/testevent/trigger ]; then
+    reset_trigger_file events/fprobes/testevent/trigger || true
+  fi
+  if [ -f events/sample-trace/foo_bar_with_fn/trigger ]; then
+    reset_trigger_file events/sample-trace/foo_bar_with_fn/trigger || true
+  fi
+  echo 0 > events/enable 2>/dev/null || true
+  clear_dynamic_events 2>/dev/null || true
+  sleep 1
+  rmmod trace-events-sample 2>/dev/null || true
+  return 0
+}
+
+trap cleanup_wprobe_triggers EXIT
+
+echo 0 > tracing_on
+
+# we will skip this test if the target function does not exist.
+if ! grep -wq "sample_timer_cb" /proc/kallsyms; then
+    echo "UNRESOLVED: sample_timer_cb not found"
+    exit_unresolved
+fi
+
+:;: "Add a wprobe event used by trigger" ;:
+echo 'w:watch rw@-1:4 address=$addr value=$value' > dynamic_events
+
+:;: "Add events for triggering wprobe" ;:
+echo 'f:fprobes/testevent sample_timer_cb timer=$arg1' >> dynamic_events
+
+:;: "Enable all events before setting triggers" ;:
+echo 1 > tracing_on
+echo 1 >> events/fprobes/testevent/enable
+echo 1 >> events/sample-trace/foo_bar_with_fn/enable
+
+:;: "Set set_wprobe trigger on testevent" ;:
+echo 'set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+if ! grep -q ^set_wprobe events/fprobes/testevent/trigger; then
+  fail "Failed to set set_wprobe trigger"
+fi
+
+# Wait for sample_timer_cb to fire and set_wprobe trigger to activate
+sleep 2
+
+:;: "Check set_wprobe trigger activated the watchpoint" ;:
+if ! grep -q watch trace; then
+  fail "Failed to trigger watchpoint"
+fi
+
+:;: "Set clear_wprobe trigger on foo_bar_with_fn" ;:
+echo 'clear_wprobe:watch' >> events/sample-trace/foo_bar_with_fn/trigger
+if ! grep -q ^clear_wprobe events/sample-trace/foo_bar_with_fn/trigger; then
+  fail "Failed to set clear_wprobe trigger"
+fi
+
+# Disable set_wprobe to prevent sample_timer_cb from re-arming the watchpoint
+echo '!set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+
+# Wait for foo_bar_with_fn to fire and clear_wprobe trigger to deactivate watchpoint
+sleep 2
+
+# Clear trace and wait to ensure no new watchpoint events are generated
+clear_trace
+sleep 1
+
+:;: "Ensure clear_wprobe trigger deactivated the watchpoint" ;:
+if ! grep -q '^0\*' events/wprobes/watch/enable; then
+  fail "clear_wprobe did not soft-disable watchpoint"
+fi
+if grep -q watch trace; then
+  fail "Failed to clear watchpoint"
+fi
+
+:;: "Remove wprobe triggers" ;:
+echo '!clear_wprobe:watch' >> events/sample-trace/foo_bar_with_fn/trigger
+if grep -q ^set_wprobe events/fprobes/testevent/trigger; then
+  fail "Failed to remove set_wprobe trigger"
+fi
+if grep -q ^clear_wprobe events/sample-trace/foo_bar_with_fn/trigger; then
+  fail "Failed to remove clear_wprobe trigger"
+fi
+if ! grep -q '^0$' events/wprobes/watch/enable; then
+  fail "Watchpoint was not disabled after removing clear_wprobe trigger"
+fi
+
+:;: "Test registering clear_wprobe before set_wprobe" ;:
+echo 'clear_wprobe:watch' >> events/sample-trace/foo_bar_with_fn/trigger
+if ! grep -q ^clear_wprobe events/sample-trace/foo_bar_with_fn/trigger; then
+  fail "Failed to register clear_wprobe before set_wprobe"
+fi
+echo 'set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+if ! grep -q ^set_wprobe events/fprobes/testevent/trigger; then
+  fail "Failed to register set_wprobe while clear_wprobe is attached"
+fi
+echo '!set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+echo '!clear_wprobe:watch' >> events/sample-trace/foo_bar_with_fn/trigger
+if ! grep -q '^0$' events/wprobes/watch/enable; then
+  fail "Watchpoint was not disabled after removing all triggers"
+fi
+
+:;: "Test removing active set_wprobe trigger force-disables wprobe and rejects cross-instance enable" ;:
+clear_trace
+echo 'set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+sleep 2
+if ! grep -q '^1\*$' events/wprobes/watch/enable; then
+  fail "set_wprobe did not activate watchpoint"
+fi
+if [ -d instances ]; then
+  mkdir instances/wprobe_test
+  if echo 1 > instances/wprobe_test/events/wprobes/watch/enable 2>/dev/null; then
+    fail "Cross-instance manual enable succeeded while trigger owns wprobe"
+  fi
+  if echo traceon > instances/wprobe_test/events/wprobes/watch/trigger 2>/dev/null; then
+    fail "Cross-instance trigger attach succeeded while trigger owns wprobe"
+  fi
+  if ! grep -q '^0$' instances/wprobe_test/events/wprobes/watch/enable; then
+    fail "Failed cross-instance trigger attach leaked soft-mode state"
+  fi
+  if echo traceon > instances/wprobe_test/events/wprobes/watch/trigger 2>/dev/null; then
+    fail "Retried cross-instance trigger attach bypassed -EBUSY guard"
+  fi
+  rmdir instances/wprobe_test
+fi
+echo '!set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+if ! grep -q '^0$' events/wprobes/watch/enable; then
+  fail "Active watchpoint was not force-disabled on last trigger removal"
+fi
+
+:;: "Test re-attaching set_wprobe and resetting orig_addr when another trigger holds sm_ref" ;:
+echo 'set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+sleep 2
+if ! grep -q '^1\*$' events/wprobes/watch/enable; then
+  fail "Re-attaching set_wprobe after last trigger removal failed"
+fi
+echo 'traceon' >> events/wprobes/watch/trigger
+echo '!set_wprobe:watch:timer' >> events/fprobes/testevent/trigger
+if ! grep -q '^0\*' events/wprobes/watch/enable; then
+  fail "Watchpoint did not return to soft-disabled with traceon trigger attached"
+fi
+echo 0 > tracing_on
+sleep 2
+if ! grep -q '^0$' tracing_on; then
+  fail "Watchpoint kept firing on stale dynamic address with traceon trigger attached"
+fi
+echo 1 > tracing_on
+echo '!traceon' >> events/wprobes/watch/trigger
+if ! grep -q '^0$' events/wprobes/watch/enable; then
+  fail "Watchpoint was not disabled after removing traceon trigger"
+fi
+
+:;: "Test field offset, count limit, and conditional clear_wprobe" ;:
+clear_trace
+echo 'set_wprobe:watch:timer+16:1' >> events/fprobes/testevent/trigger
+if ! grep -Eq '^set_wprobe:watch:timer\+16:count=[01]' events/fprobes/testevent/trigger; then
+  fail "Failed to set counted set_wprobe trigger with offset"
+fi
+
+sleep 2
+if ! grep -q watch trace; then
+  fail "Failed to trigger watchpoint with field offset and count"
+fi
+if ! grep -q '^set_wprobe:watch:timer+16:count=0' events/fprobes/testevent/trigger; then
+  fail "Counted set_wprobe trigger did not decrement count to 0"
+fi
+
+echo 'clear_wprobe:watch:timer+16' >> events/fprobes/testevent/trigger
+echo '!set_wprobe:watch:timer+16' >> events/fprobes/testevent/trigger
+sleep 2
+clear_trace
+sleep 1
+if ! grep -q '^0\*' events/wprobes/watch/enable; then
+  fail "Conditional clear_wprobe did not soft-disable watchpoint"
+fi
+if grep -q watch trace; then
+  fail "Failed to clear watchpoint with conditional clear_wprobe"
+fi
+echo '!clear_wprobe:watch:timer+16' >> events/fprobes/testevent/trigger
+
+:;: "Verify dynamic_events preserves -1 spec and spec-based removal works" ;:
+if ! grep -q '^w:wprobes/watch rw@-1:4 ' dynamic_events; then
+  fail "dynamic_events did not preserve rw@-1:4 after trigger teardown"
+fi
+echo '!w:wprobes/watch rw@-1:4 address=$addr value=$value' >> dynamic_events
+if grep -q '^w:wprobes/watch ' dynamic_events; then
+  fail "Failed to remove wprobe by original -1 spec"
+fi
+
+:;: "Disable events and remove dynamic events" ;:
+echo 0 > events/enable
+echo > dynamic_events
+clear_trace
+
+exit 0
