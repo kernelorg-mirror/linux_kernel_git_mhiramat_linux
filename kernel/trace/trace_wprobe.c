@@ -6,7 +6,11 @@
  */
 #define pr_fmt(fmt)	"trace_wprobe: " fmt
 
+#include <linux/atomic.h>
 #include <linux/compiler.h>
+#include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
+#include <linux/errno.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/kallsyms.h>
 #include <linux/list.h>
@@ -16,11 +20,15 @@
 #include <linux/preempt.h>
 #include <linux/rculist.h>
 #include <linux/security.h>
+#include <linux/spinlock.h>
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
+#include <linux/irq_work.h>
 
 #include <asm/ptrace.h>
 
+#include "trace.h"
 #include "trace_dynevent.h"
 #include "trace_probe.h"
 #include "trace_probe_kernel.h"
@@ -46,12 +54,29 @@ static struct dyn_event_operations trace_wprobe_ops = {
 
 struct trace_wprobe {
 	struct dyn_event	devent;
+	struct list_head	active_list;
 	struct perf_event * __percpu *bp_event;
 	unsigned long		addr;
+#ifdef CONFIG_WPROBE_TRIGGERS
+	unsigned long		orig_addr;
+	int			trigger_ref;
+	struct trace_event_file	*trigger_file;
+#endif
 	int			offset;
 	int			len;
 	int			type;
 	const char		*symbol;
+	raw_spinlock_t		lock;
+	struct irq_work		irq_work;
+	struct work_struct	work;
+	atomic_t		missed;
+	/*
+	 * work_pending is set to 1 before irq_work_queue() and cleared to 0
+	 * after wprobe_work_func() finishes on_each_cpu(). This prevents a
+	 * new trigger from overwriting tw->addr while the work is propagating
+	 * the old address to per-CPU debug registers via IPI.
+	 */
+	atomic_t		work_pending;
 	struct trace_probe	tp;
 };
 
@@ -64,6 +89,9 @@ static struct trace_wprobe *to_trace_wprobe(struct dyn_event *ev)
 {
 	return container_of(ev, struct trace_wprobe, devent);
 }
+
+static DEFINE_MUTEX(wprobe_mutex);
+static LIST_HEAD(active_wprobes);
 
 #define for_each_trace_wprobe(pos, dpos)			\
 	for_each_dyn_event(dpos)				\
@@ -78,6 +106,15 @@ static bool trace_wprobe_is_busy(struct dyn_event *ev)
 
 static int __parse_address_spec(const char *spec, unsigned long *addr, int *type,
 				int *len, char **symbol, int *offset, bool is_match);
+
+static inline unsigned long trace_wprobe_orig_addr(struct trace_wprobe *tw)
+{
+#ifdef CONFIG_WPROBE_TRIGGERS
+	return tw->orig_addr;
+#else
+	return tw->addr;
+#endif
+}
 
 static bool trace_wprobe_match_command_head(struct trace_wprobe *tw,
 					    int argc, const char **argv)
@@ -99,7 +136,7 @@ static bool trace_wprobe_match_command_head(struct trace_wprobe *tw,
 		if (!symbol || strcmp(tw->symbol, symbol) != 0 ||
 		    tw->offset != offset)
 			return false;
-	} else if (symbol || tw->addr != addr) {
+	} else if (symbol || trace_wprobe_orig_addr(tw) != addr) {
 		return false;
 	}
 
@@ -226,28 +263,154 @@ static int __register_trace_wprobe(struct trace_wprobe *tw)
 	attr.bp_len = tw->len;
 	attr.bp_type = tw->type;
 
-	tw->bp_event = register_wide_hw_breakpoint(&attr, wprobe_perf_handler, tw);
+	cpus_read_lock();
+	tw->bp_event = register_wide_hw_breakpoint_cpuslocked(&attr,
+							      wprobe_perf_handler,
+							      tw);
 	if (IS_ERR_PCPU(tw->bp_event)) {
 		int ret = PTR_ERR_PCPU(tw->bp_event);
 
 		tw->bp_event = NULL;
+		cpus_read_unlock();
 		return ret;
 	}
+
+	mutex_lock(&wprobe_mutex);
+	list_add(&tw->active_list, &active_wprobes);
+	mutex_unlock(&wprobe_mutex);
+	cpus_read_unlock();
 
 	return 0;
 }
 
 static void __unregister_trace_wprobe(struct trace_wprobe *tw)
 {
+	struct perf_event * __percpu *bp_event;
+	unsigned long flags;
+
 	if (tw->bp_event) {
-		unregister_wide_hw_breakpoint(tw->bp_event);
-		tw->bp_event = NULL;
+		mutex_lock(&wprobe_mutex);
+		list_del_init(&tw->active_list);
+		mutex_unlock(&wprobe_mutex);
+
+		raw_spin_lock_irqsave(&tw->lock, flags);
+		bp_event = tw->bp_event;
+		WRITE_ONCE(tw->bp_event, NULL);
+		raw_spin_unlock_irqrestore(&tw->lock, flags);
+
+		irq_work_sync(&tw->irq_work);
+		cancel_work_sync(&tw->work);
+		atomic_set(&tw->work_pending, 0);
+		unregister_wide_hw_breakpoint(bp_event);
+#ifdef CONFIG_WPROBE_TRIGGERS
+		WRITE_ONCE(tw->addr, tw->orig_addr);
+#endif
 	}
+}
+
+static int wprobe_cpu_online(unsigned int cpu)
+{
+	struct trace_wprobe *tw;
+
+	mutex_lock(&wprobe_mutex);
+	list_for_each_entry(tw, &active_wprobes, active_list) {
+		if (tw->bp_event && !per_cpu(*tw->bp_event, cpu)) {
+			struct perf_event_attr attr;
+			struct perf_event *bp;
+
+			hw_breakpoint_init(&attr);
+			attr.bp_addr = READ_ONCE(tw->addr);
+			attr.bp_len = tw->len;
+			attr.bp_type = tw->type;
+
+			bp = perf_event_create_kernel_counter(&attr, cpu, NULL,
+							      wprobe_perf_handler, tw);
+			if (!IS_ERR(bp))
+				per_cpu(*tw->bp_event, cpu) = bp;
+		}
+	}
+	mutex_unlock(&wprobe_mutex);
+
+	return 0;
+}
+
+static int wprobe_cpu_offline(unsigned int cpu)
+{
+	struct trace_wprobe *tw;
+
+	mutex_lock(&wprobe_mutex);
+	list_for_each_entry(tw, &active_wprobes, active_list) {
+		if (tw->bp_event) {
+			struct perf_event *bp = per_cpu(*tw->bp_event, cpu);
+
+			if (bp) {
+				per_cpu(*tw->bp_event, cpu) = NULL;
+				unregister_hw_breakpoint(bp);
+			}
+		}
+	}
+	mutex_unlock(&wprobe_mutex);
+
+	return 0;
+}
+
+static int trace_wprobe_update_local(struct trace_wprobe *tw, unsigned long addr)
+{
+	struct perf_event * __percpu *pevent;
+	struct perf_event *bp;
+
+	pevent = READ_ONCE(tw->bp_event);
+	if (!pevent)
+		return -EINVAL;
+
+	bp = *this_cpu_ptr(pevent);
+	if (!bp)
+		return -EINVAL;
+
+	if (bp->attr.bp_addr == addr)
+		return 0;
+
+	return modify_local_hw_breakpoint_addr(bp, addr);
+}
+
+static void wprobe_smp_update_func(void *info)
+{
+	struct trace_wprobe *tw = info;
+	unsigned long addr = READ_ONCE(tw->addr);
+
+	if (trace_wprobe_update_local(tw, addr))
+		atomic_inc(&tw->missed);
+}
+
+static void wprobe_work_func(struct work_struct *work)
+{
+	struct trace_wprobe *tw = container_of(work, struct trace_wprobe, work);
+
+	cpus_read_lock();
+	on_each_cpu(wprobe_smp_update_func, tw, true);
+	cpus_read_unlock();
+	/*
+	 * Clear work_pending after all CPUs have updated their local debug
+	 * registers.  A new trigger may now update tw->addr and queue a new
+	 * irq_work.
+	 */
+	atomic_set(&tw->work_pending, 0);
+}
+
+static void wprobe_irq_work_func(struct irq_work *irq_work)
+{
+	struct trace_wprobe *tw = container_of(irq_work, struct trace_wprobe, irq_work);
+
+	schedule_work(&tw->work);
 }
 
 static void free_trace_wprobe(struct trace_wprobe *tw)
 {
 	if (tw) {
+		if (tw->work.func) {
+			irq_work_sync(&tw->irq_work);
+			cancel_work_sync(&tw->work);
+		}
 		trace_probe_cleanup(&tw->tp);
 		kfree(tw->symbol);
 		kfree(tw);
@@ -272,6 +435,13 @@ static struct trace_wprobe *alloc_trace_wprobe(const char *group,
 	if (!tw)
 		return ERR_PTR(-ENOMEM);
 
+	raw_spin_lock_init(&tw->lock);
+	INIT_LIST_HEAD(&tw->active_list);
+	init_irq_work(&tw->irq_work, wprobe_irq_work_func);
+	INIT_WORK(&tw->work, wprobe_work_func);
+	atomic_set(&tw->missed, 0);
+	atomic_set(&tw->work_pending, 0);
+
 	if (symbol) {
 		tw->symbol = kstrdup(symbol, GFP_KERNEL);
 		if (!tw->symbol)
@@ -279,6 +449,9 @@ static struct trace_wprobe *alloc_trace_wprobe(const char *group,
 	}
 	tw->offset = offset;
 	tw->addr = addr;
+#ifdef CONFIG_WPROBE_TRIGGERS
+	tw->orig_addr = addr;
+#endif
 	tw->len = len;
 	tw->type = type;
 
@@ -449,6 +622,21 @@ static int enable_trace_wprobe(struct trace_event_call *call,
 	tp = trace_probe_primary_from_call(call);
 	if (WARN_ON_ONCE(!tp))
 		return -ENODEV;
+
+#ifdef CONFIG_WPROBE_TRIGGERS
+	/*
+	 * Reject enabling a trigger-managed wprobe from another trace
+	 * instance while triggers own it. The first trigger calls into
+	 * here before incrementing tw->trigger_ref, and subsequent
+	 * triggers in the same instance only bump sm_ref without
+	 * invoking TRACE_REG_REGISTER again.
+	 */
+	list_for_each_entry(tw, trace_probe_probe_list(tp), tp.list) {
+		if (tw->trigger_ref > 0)
+			return -EBUSY;
+	}
+#endif
+
 	enabled = trace_probe_is_enabled(tp);
 
 	if (file) {
@@ -550,6 +738,11 @@ static bool trace_wprobe_is_valid_addr(unsigned long addr, int len)
 	return true;
 }
 
+#ifdef CONFIG_WPROBE_TRIGGERS
+static u64 wprobe_trigger_clear_target __aligned(8);
+#define WPROBE_DEFAULT_CLEAR_ADDRESS ((unsigned long)&wprobe_trigger_clear_target)
+#endif
+
 static int __parse_address_spec(const char *spec, unsigned long *addr, int *type,
 				int *len, char **symbol, int *offset, bool is_match)
 {
@@ -616,7 +809,13 @@ static int __parse_address_spec(const char *spec, unsigned long *addr, int *type
 		}
 	}
 
+#ifdef CONFIG_WPROBE_TRIGGERS
+	if (strcmp(at + 1, "-1") == 0) {
+		_addr = WPROBE_DEFAULT_CLEAR_ADDRESS;
+	} else if (kstrtoul(at + 1, 0, &_addr) != 0) {
+#else
 	if (kstrtoul(at + 1, 0, &_addr) != 0) {
+#endif
 		char *off_str = strpbrk(at + 1, "+-");
 
 		if (off_str) {
@@ -786,6 +985,7 @@ static int trace_wprobe_release(struct dyn_event *ev)
 static int trace_wprobe_show(struct seq_file *m, struct dyn_event *ev)
 {
 	struct trace_wprobe *tw = to_trace_wprobe(ev);
+	unsigned long addr = trace_wprobe_orig_addr(tw);
 	const char *type_str;
 	int i, len;
 
@@ -814,8 +1014,12 @@ static int trace_wprobe_show(struct seq_file *m, struct dyn_event *ev)
 				   tw->offset, len);
 		else
 			seq_printf(m, " %s@%s:%d", type_str, tw->symbol, len);
+#ifdef CONFIG_WPROBE_TRIGGERS
+	} else if (addr == WPROBE_DEFAULT_CLEAR_ADDRESS) {
+		seq_printf(m, " %s@-1:%d", type_str, len);
+#endif
 	} else {
-		seq_printf(m, " %s@0x%lx:%d", type_str, tw->addr, len);
+		seq_printf(m, " %s@0x%lx:%d", type_str, addr, len);
 	}
 
 	for (i = 0; i < tw->tp.nr_args; i++)
@@ -826,9 +1030,741 @@ static int trace_wprobe_show(struct seq_file *m, struct dyn_event *ev)
 	return 0;
 }
 
+static enum cpuhp_state wprobe_hp_state __ro_after_init;
+
 static __init int init_wprobe_trace(void)
 {
-	return dyn_event_register(&trace_wprobe_ops);
+	int ret;
+
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "trace/wprobe:online",
+				wprobe_cpu_online, wprobe_cpu_offline);
+	if (ret < 0)
+		return ret;
+
+	wprobe_hp_state = ret;
+
+	ret = dyn_event_register(&trace_wprobe_ops);
+	if (ret)
+		cpuhp_remove_state(wprobe_hp_state);
+
+	return ret;
 }
 fs_initcall(init_wprobe_trace);
 
+#ifdef CONFIG_WPROBE_TRIGGERS
+
+#define SET_WPROBE_STR		"set_wprobe"
+#define CLEAR_WPROBE_STR	"clear_wprobe"
+#define wprobe_trigger_log_err(file, glob, offs, err) \
+	tracing_log_err((file)->tr, "wprobe_trigger", glob, \
+			trace_probe_err_text, TP_ERR_##err, offs)
+
+struct wprobe_trigger_data {
+	struct trace_event_file	*file;
+	struct trace_wprobe	*tw;
+	int			offset;
+	long			adjust;
+	const char		*field;
+	bool			clear;
+};
+
+static DEFINE_PER_CPU(bool, wprobe_trigger_busy);
+
+static bool __wprobe_count_func(struct event_trigger_data *data,
+				unsigned long addr)
+{
+	struct wprobe_trigger_data *wprobe_data = data->private_data;
+	struct trace_wprobe *tw = wprobe_data->tw;
+	unsigned long cur_addr;
+
+	if (atomic_read(&tw->work_pending))
+		return false;
+
+	cur_addr = READ_ONCE(tw->addr);
+
+	if (!wprobe_data->clear) {
+		if (cur_addr != WPROBE_DEFAULT_CLEAR_ADDRESS)
+			return false;
+		if (!trace_wprobe_is_valid_addr(addr, tw->len))
+			return false;
+	} else {
+		if (cur_addr == WPROBE_DEFAULT_CLEAR_ADDRESS)
+			return false;
+		if (wprobe_data->field && cur_addr != addr)
+			return false;
+	}
+
+	return true;
+}
+
+static bool wprobe_count_func(struct event_trigger_data *data,
+			      struct trace_buffer *buffer, void *rec,
+			      struct ring_buffer_event *event)
+{
+	struct wprobe_trigger_data *wprobe_data = data->private_data;
+	struct trace_wprobe *tw = wprobe_data->tw;
+	unsigned long addr = 0;
+
+	if (in_nmi())
+		return false;
+
+	if (this_cpu_read(wprobe_trigger_busy)) {
+		atomic_inc(&tw->missed);
+		return false;
+	}
+
+	if (!data->count)
+		return false;
+
+	if (wprobe_data->field) {
+		if (!rec)
+			return false;
+		addr = *(unsigned long *)((char *)rec + wprobe_data->offset);
+		addr += wprobe_data->adjust;
+	}
+
+	/*
+	 * Pre-check locklessly whether the wprobe can accept this trigger.
+	 * If the probe is already busy, record it as missed and do not invoke
+	 * wprobe_trigger(). Note that data->count is not decremented here;
+	 * it is decremented under tw->lock in wprobe_trigger() to ensure
+	 * count budget is only consumed when the hardware update succeeds.
+	 */
+	if (!__wprobe_count_func(data, addr)) {
+		atomic_inc(&tw->missed);
+		return false;
+	}
+
+	return true;
+}
+
+static void wprobe_trigger(struct event_trigger_data *data,
+			   struct trace_buffer *buffer,  void *rec,
+			   struct ring_buffer_event *event)
+{
+	struct wprobe_trigger_data *wprobe_data = data->private_data;
+	struct trace_wprobe *tw = wprobe_data->tw;
+	unsigned long target_addr, addr = 0, flags;
+	bool queue_work = false;
+
+	if (in_nmi())
+		return;
+
+	if (wprobe_data->field) {
+		if (!rec)
+			return;
+		addr = *(unsigned long *)((char *)rec + wprobe_data->offset);
+		addr += wprobe_data->adjust;
+	}
+
+	/*
+	 * Guard against reentrancy on the local CPU. Nested events can fire
+	 * from inside trace_wprobe_update_local() (e.g., fprobe) or from
+	 * irq_work_queue() (e.g., msr:write_msr on x2APIC) and would
+	 * otherwise self-deadlock on tw->lock.
+	 */
+	local_irq_save(flags);
+	if (__this_cpu_read(wprobe_trigger_busy)) {
+		atomic_inc(&tw->missed);
+		local_irq_restore(flags);
+		return;
+	}
+	__this_cpu_write(wprobe_trigger_busy, true);
+
+	raw_spin_lock(&tw->lock);
+
+	if (!__wprobe_count_func(data, addr)) {
+		atomic_inc(&tw->missed);
+		goto out;
+	}
+
+	/*
+	 * For counted triggers, verify data->count is still available under
+	 * tw->lock to prevent concurrent executions from exceeding the limit.
+	 */
+	if ((data->flags & EVENT_TRIGGER_FL_COUNT) && !data->count)
+		goto out;
+
+	target_addr = wprobe_data->clear ? WPROBE_DEFAULT_CLEAR_ADDRESS : addr;
+
+	/*
+	 * Try updating the hardware breakpoint on the local CPU first.
+	 * If this fails, skip updating tw->addr and do not queue irq_work.
+	 * Note that this wprobe will not be traced until tw_addr is updated.
+	 * (e.g. NMI happens on this CPU.)
+	 */
+	if (trace_wprobe_update_local(tw, target_addr)) {
+		atomic_inc(&tw->missed);
+		goto out;
+	}
+
+	/*
+	 * Decrement data->count here under tw->lock only after the local
+	 * hardware breakpoint has been successfully updated. This avoids:
+	 * 1) Consuming count on trigger attempts that failed/missed.
+	 * 2) Race windows where concurrent CPUs decrement count and underflow
+	 *    to -1 (unlimited).
+	 */
+	if (data->flags & EVENT_TRIGGER_FL_COUNT) {
+		if (data->count > 0)
+			(data->count)--;
+	}
+
+	WRITE_ONCE(tw->addr, target_addr);
+	if (!wprobe_data->clear)
+		clear_bit(EVENT_FILE_FL_SOFT_DISABLED_BIT, &wprobe_data->file->flags);
+	else
+		set_bit(EVENT_FILE_FL_SOFT_DISABLED_BIT, &wprobe_data->file->flags);
+
+	/*
+	 * For other CPUs, kick irq_work to asynchronously propagate
+	 * the new address after dropping tw->lock.
+	 */
+	if (num_online_cpus() > 1) {
+		atomic_set(&tw->work_pending, 1);
+		queue_work = true;
+	}
+
+out:
+	raw_spin_unlock(&tw->lock);
+	if (queue_work)
+		irq_work_queue(&tw->irq_work);
+	__this_cpu_write(wprobe_trigger_busy, false);
+	local_irq_restore(flags);
+}
+
+static void free_wprobe_trigger_data(struct wprobe_trigger_data *wprobe_data)
+{
+	if (wprobe_data) {
+		kfree(wprobe_data->field);
+		kfree(wprobe_data);
+	}
+}
+
+static void free_private_wprobe_trigger_data(struct event_trigger_data *data)
+{
+	free_wprobe_trigger_data(data->private_data);
+}
+
+static int wprobe_trigger_print(struct seq_file *m,
+			       struct event_trigger_data *data)
+{
+	struct wprobe_trigger_data *wprobe_data = data->private_data;
+	int missed = atomic_read(&wprobe_data->tw->missed);
+
+	if (wprobe_data->clear) {
+		seq_printf(m, "%s:%s", CLEAR_WPROBE_STR,
+			   trace_event_name(wprobe_data->file->event_call));
+		if (wprobe_data->field) {
+			seq_printf(m, ":%s%+ld",
+				   wprobe_data->field, wprobe_data->adjust);
+		}
+	} else {
+		seq_printf(m, "%s:%s:%s%+ld", SET_WPROBE_STR,
+			   trace_event_name(wprobe_data->file->event_call),
+			   wprobe_data->field, wprobe_data->adjust);
+	}
+
+	if (data->count == -1)
+		seq_puts(m, ":unlimited");
+	else
+		seq_printf(m, ":count=%ld", data->count);
+
+	if (data->filter_str)
+		seq_printf(m, " if %s", data->filter_str);
+
+	if (missed)
+		seq_printf(m, " # missed: %d", missed);
+
+	seq_putc(m, '\n');
+
+	return 0;
+}
+
+static struct wprobe_trigger_data *
+wprobe_trigger_alloc(struct trace_wprobe *tw, struct trace_event_file *file,
+		     bool clear)
+{
+	struct wprobe_trigger_data *wprobe_data;
+
+	wprobe_data = kzalloc_obj(*wprobe_data);
+	if (!wprobe_data)
+		return NULL;
+
+	wprobe_data->tw = tw;
+	wprobe_data->clear = clear;
+	wprobe_data->file = file;
+
+	return wprobe_data;
+}
+
+static void wprobe_trigger_free(struct event_trigger_data *data)
+{
+	struct wprobe_trigger_data *wprobe_data = data->private_data;
+	struct trace_wprobe *tw = wprobe_data->tw;
+
+	if (WARN_ON_ONCE(data->ref <= 0))
+		return;
+
+	data->ref--;
+	if (!data->ref) {
+		tw->trigger_ref--;
+		if (tw->trigger_ref > 0) {
+			/*
+			 * Other triggers remain attached to this wprobe, so
+			 * tw->bp_event and the event reference stay alive.
+			 * Batch-free trigger data asynchronously via
+			 * trigger_kthread; free_private_wprobe_trigger_data()
+			 * does not touch tw or file.
+			 */
+			trace_event_enable_disable(wprobe_data->file, 0, 1);
+			trigger_data_free(data);
+			return;
+		}
+
+		/*
+		 * Last trigger on this wprobe: synchronize once so all
+		 * in-flight wprobe_trigger() callbacks exit before tearing
+		 * down tw->bp_event and releasing the dynamic event ref.
+		 */
+		tw->trigger_file = NULL;
+		if (rcu_access_pointer(data->filter) && data->cmd_ops->set_filter)
+			data->cmd_ops->set_filter(NULL, data, NULL);
+		else if (system_state != SYSTEM_BOOTING)
+			tracepoint_synchronize_unregister();
+
+		/*
+		 * Force-disable the wprobe event when its last trigger is
+		 * removed so scarce hardware debug registers are released and
+		 * the watchpoint does not stay armed on a trigger-captured
+		 * dynamic address.
+		 */
+		set_bit(EVENT_FILE_FL_SOFT_DISABLED_BIT,
+			&wprobe_data->file->flags);
+		trace_event_enable_disable(wprobe_data->file, 0, 1);
+
+		/*
+		 * If another soft-mode user (e.g. a trigger attached to this
+		 * wprobe event itself in the same instance) kept sm_ref > 0
+		 * and tw->bp_event alive, flush pending updates and reset the
+		 * hardware breakpoint address back to tw->orig_addr.
+		 */
+		if (READ_ONCE(tw->bp_event)) {
+			irq_work_sync(&tw->irq_work);
+			cancel_work_sync(&tw->work);
+			atomic_set(&tw->work_pending, 0);
+			WRITE_ONCE(tw->addr, tw->orig_addr);
+			cpus_read_lock();
+			on_each_cpu(wprobe_smp_update_func, tw, true);
+			cpus_read_unlock();
+		}
+
+		trace_event_put_ref(trace_probe_event_call(&tw->tp));
+		free_wprobe_trigger_data(wprobe_data);
+		kfree(data);
+	}
+}
+
+static int wprobe_trigger_cmd_parse(struct event_command *cmd_ops,
+				    struct trace_event_file *file,
+				    char *glob, char *cmd,
+				    char *param_and_filter)
+{
+	/*
+	 * set_wprobe:EVENT:FIELD[+OFFS]
+	 * clear_wprobe:EVENT[:FIELD[+OFFS]]
+	 */
+	struct wprobe_trigger_data *wprobe_data = NULL;
+	struct event_trigger_data *trigger_data = NULL;
+	struct trace_event_file *wprobe_file;
+	struct trace_array *tr = file->tr;
+	char *orig_cmd __free(kfree) = NULL;
+	char *event_str, *field_str, *comment;
+	struct ftrace_event_field *field;
+	struct trace_event_call *event;
+	bool remove, clear = false;
+	struct trace_wprobe *tw;
+	char *param, *filter;
+	int ret;
+
+	remove = event_trigger_check_remove(glob);
+
+	if (!strcmp(cmd, CLEAR_WPROBE_STR))
+		clear = true;
+
+	if (event_trigger_empty_param(param_and_filter)) {
+		wprobe_trigger_log_err(file, glob, strlen(glob), WPROBE_NOT_FOUND);
+		return -EINVAL;
+	}
+
+	/* Recover original trigger string to show the error log correctly. */
+	if (cmd[strlen(cmd)] == '\0' && cmd + strlen(cmd) < param_and_filter) {
+		size_t cmd_len = strlen(cmd);
+
+		cmd[cmd_len] = (cmd + cmd_len == param_and_filter - 1) ? ':' : ' ';
+	}
+	comment = strchr(param_and_filter, '#');
+	if (comment)
+		*comment = '\0';
+
+	orig_cmd = kstrdup(glob, GFP_KERNEL);
+	if (!orig_cmd)
+		return -ENOMEM;
+
+	if (!*param_and_filter) {
+		wprobe_trigger_log_err(file, orig_cmd, param_and_filter - glob,
+				       WPROBE_NOT_FOUND);
+		return -EINVAL;
+	}
+
+	ret = event_trigger_separate_filter(param_and_filter, &param, &filter, true);
+	if (ret)
+		return ret;
+
+	if (file->event_call->flags & TRACE_EVENT_FL_KPROBE) {
+		wprobe_trigger_log_err(file, orig_cmd, 0, WPROBE_ON_KPROBE);
+		return -EOPNOTSUPP;
+	}
+
+	event_str = strsep(&param, ":");
+
+	/* Find target wprobe */
+	tw = find_trace_wprobe(event_str, WPROBE_EVENT_SYSTEM);
+	if (!tw) {
+		wprobe_trigger_log_err(file, orig_cmd, event_str - glob,
+				       WPROBE_NOT_FOUND);
+		return -ENOENT;
+	}
+
+	wprobe_file = find_event_file(tr, WPROBE_EVENT_SYSTEM, event_str);
+	if (!wprobe_file) {
+		wprobe_trigger_log_err(file, orig_cmd, event_str - glob,
+				       WPROBE_NOT_FOUND);
+		return -EINVAL;
+	}
+
+	/*
+	 * Reject attaching triggers to a manually enabled wprobe, or
+	 * sharing one wprobe across different trace instances.
+	 */
+	if (!remove) {
+		if (tw->trigger_ref) {
+			if (tw->trigger_file != wprobe_file) {
+				wprobe_trigger_log_err(file, orig_cmd,
+						       event_str - glob,
+						       WPROBE_BUSY);
+				return -EBUSY;
+			}
+		} else if (trace_probe_is_enabled(&tw->tp)) {
+			wprobe_trigger_log_err(file, orig_cmd,
+					       event_str - glob, WPROBE_BUSY);
+			return -EBUSY;
+		}
+	}
+
+	wprobe_data = wprobe_trigger_alloc(tw, wprobe_file, clear);
+	if (!wprobe_data)
+		return -ENOMEM;
+
+	/* clear_wprobe does not need field, but can have optional field. */
+	if (!clear) {
+		char *offs;
+
+		/* Find target field, which must be equivalent to "void *" */
+		field_str = strsep(&param, ":");
+		if (!field_str) {
+			wprobe_trigger_log_err(file, orig_cmd,
+					       (event_str - glob) + strlen(event_str),
+					       WPROBE_NEED_FIELD);
+			ret = -EINVAL;
+			goto out_free;
+		}
+
+		offs = strpbrk(field_str, "+-");
+		if (offs) {
+			long val;
+
+			if (kstrtol(offs, 0, &val) < 0) {
+				wprobe_trigger_log_err(file, orig_cmd,
+						       offs - glob,
+						       BAD_DEREF_OFFS);
+				ret = -EINVAL;
+				goto out_free;
+			}
+			wprobe_data->adjust = val;
+			*offs = '\0';
+		}
+
+		event = file->event_call;
+		field = trace_find_event_field(event, field_str);
+		if (!field) {
+			wprobe_trigger_log_err(file, orig_cmd, field_str - glob,
+					       NO_EVENT_FIELD);
+			ret = -ENOENT;
+			goto out_free;
+		}
+
+		if (field->size != sizeof(void *)) {
+			wprobe_trigger_log_err(file, orig_cmd, field_str - glob,
+					       WPROBE_BAD_FIELD);
+			ret = -ENOEXEC;
+			goto out_free;
+		}
+		wprobe_data->offset = field->offset;
+		wprobe_data->field = kstrdup(field_str, GFP_KERNEL);
+		if (!wprobe_data->field) {
+			ret = -ENOMEM;
+			goto out_free;
+		}
+	} else if (param && (isalpha(param[0]) || param[0] == '_')) {
+		if (strncmp(param, "count=", 6) != 0 &&
+		    (strcmp(param, "unlimited") != 0 ||
+		     trace_find_event_field(file->event_call, "unlimited"))) {
+			char *offs;
+
+			field_str = strsep(&param, ":");
+			offs = strpbrk(field_str, "+-");
+			if (offs) {
+				long val;
+
+				if (kstrtol(offs, 0, &val) < 0) {
+					wprobe_trigger_log_err(file, orig_cmd,
+							       offs - glob,
+							       BAD_DEREF_OFFS);
+					ret = -EINVAL;
+					goto out_free;
+				}
+				wprobe_data->adjust = val;
+				*offs = '\0';
+			}
+
+			event = file->event_call;
+			field = trace_find_event_field(event, field_str);
+			if (!field) {
+				wprobe_trigger_log_err(file, orig_cmd,
+						       field_str - glob,
+						       NO_EVENT_FIELD);
+				ret = -ENOENT;
+				goto out_free;
+			}
+
+			if (field->size != sizeof(void *)) {
+				wprobe_trigger_log_err(file, orig_cmd,
+						       field_str - glob,
+						       WPROBE_BAD_FIELD);
+				ret = -ENOEXEC;
+				goto out_free;
+			}
+			wprobe_data->offset = field->offset;
+			wprobe_data->field = kstrdup(field_str, GFP_KERNEL);
+			if (!wprobe_data->field) {
+				ret = -ENOMEM;
+				goto out_free;
+			}
+		}
+	}
+
+	if (param) {
+		if (!strcmp(param, "unlimited"))
+			param = NULL;
+		else if (!strncmp(param, "count=", 6))
+			param += 6;
+	}
+
+	trigger_data = trigger_data_alloc(cmd_ops, cmd, param, wprobe_data);
+	if (!trigger_data) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	trigger_data->private_data_free = free_private_wprobe_trigger_data;
+
+	if (remove) {
+		event_trigger_unregister(cmd_ops, file, glob + 1, trigger_data);
+		free_wprobe_trigger_data(wprobe_data);
+		kfree(trigger_data);
+		return 0;
+	}
+
+	/* Up the trigger_data count to make sure nothing frees it on failure */
+	event_trigger_init(trigger_data);
+
+	ret = event_trigger_parse_num(param, trigger_data);
+	if (ret) {
+		wprobe_trigger_log_err(file, orig_cmd, param - glob, BAD_IMM);
+		goto out_free_trigger;
+	}
+
+	ret = event_trigger_set_filter(cmd_ops, file, filter, trigger_data);
+	if (ret < 0)
+		goto out_free_trigger;
+
+	/*
+	 * Take one dynamic event reference and park tw->addr on the dummy
+	 * clear address when attaching the first trigger to this wprobe.
+	 */
+	if (!tw->trigger_ref) {
+		if (!trace_event_try_get_ref(wprobe_file->event_call)) {
+			ret = -ENODEV;
+			goto out_free_trigger;
+		}
+		WRITE_ONCE(tw->addr, WPROBE_DEFAULT_CLEAR_ADDRESS);
+	}
+
+	ret = trace_event_enable_disable(wprobe_file, 1, 1);
+	if (ret < 0) {
+		if (!tw->trigger_ref)
+			WRITE_ONCE(tw->addr, tw->orig_addr);
+		goto out_put;
+	}
+
+	ret = event_trigger_register(cmd_ops, file, glob, trigger_data);
+	if (ret)
+		goto out_disable;
+
+	if (!tw->trigger_ref)
+		tw->trigger_file = wprobe_file;
+	tw->trigger_ref++;
+
+	/* Balance the event_trigger_init() at registration start */
+	event_trigger_free(trigger_data);
+	return 0;
+
+out_disable:
+	trace_event_enable_disable(wprobe_file, 0, 1);
+	if (!tw->trigger_ref && !trace_probe_is_enabled(&tw->tp))
+		WRITE_ONCE(tw->addr, tw->orig_addr);
+out_put:
+	if (!tw->trigger_ref)
+		trace_event_put_ref(wprobe_file->event_call);
+out_free_trigger:
+	event_trigger_reset_filter(cmd_ops, trigger_data);
+	free_wprobe_trigger_data(wprobe_data);
+	kfree(trigger_data);
+	return ret;
+
+out_free:
+	free_wprobe_trigger_data(wprobe_data);
+	return ret;
+}
+
+/* Return event_trigger_data if there is a trigger which points the same wprobe */
+static struct event_trigger_data *
+wprobe_trigger_find_same(struct event_trigger_data *test,
+			 struct trace_event_file *file)
+{
+	struct wprobe_trigger_data *test_wprobe_data = test->private_data;
+	struct wprobe_trigger_data *wprobe_data;
+	struct event_trigger_data *iter;
+
+	list_for_each_entry(iter, &file->triggers, list) {
+		wprobe_data = iter->private_data;
+		if (!wprobe_data ||
+		    iter->cmd_ops->trigger_type !=
+		    test->cmd_ops->trigger_type)
+			continue;
+		if (wprobe_data->tw == test_wprobe_data->tw &&
+		    wprobe_data->clear == test_wprobe_data->clear)
+			return iter;
+	}
+	return NULL;
+}
+
+static int wprobe_register_trigger(char *glob,
+				   struct event_trigger_data *data,
+				   struct trace_event_file *file)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&event_mutex);
+
+	/* The same wprobe is not accept on the same file (event) */
+	if (wprobe_trigger_find_same(data, file))
+		return -EEXIST;
+
+	if (data->cmd_ops->init) {
+		ret = data->cmd_ops->init(data);
+		if (ret < 0)
+			return ret;
+	}
+
+	list_add_rcu(&data->list, &file->triggers);
+
+	update_cond_flag(file);
+	ret = trace_event_trigger_enable_disable(file, 1);
+	if (ret < 0) {
+		list_del_rcu(&data->list);
+		update_cond_flag(file);
+		tracepoint_synchronize_unregister();
+		if (data->cmd_ops->free)
+			data->cmd_ops->free(data);
+	}
+	return ret;
+}
+
+static void wprobe_unregister_trigger(char *glob,
+				      struct event_trigger_data *test,
+				      struct trace_event_file *file)
+{
+	struct event_trigger_data *data;
+
+	lockdep_assert_held(&event_mutex);
+
+	data = wprobe_trigger_find_same(test, file);
+	if (!data)
+		return;
+
+	list_del_rcu(&data->list);
+	trace_event_trigger_enable_disable(file, 0);
+	update_cond_flag(file);
+	if (data->cmd_ops->free)
+		data->cmd_ops->free(data);
+}
+
+static struct event_command trigger_wprobe_set_cmd = {
+	.name			= SET_WPROBE_STR,
+	.trigger_type		= ETT_EVENT_WPROBE,
+	/* This triggers after when the event is recorded. */
+	.flags			= EVENT_CMD_FL_NEEDS_REC,
+	.parse			= wprobe_trigger_cmd_parse,
+	.reg			= wprobe_register_trigger,
+	.unreg			= wprobe_unregister_trigger,
+	.set_filter		= set_trigger_filter,
+	.trigger		= wprobe_trigger,
+	.count_func		= wprobe_count_func,
+	.print			= wprobe_trigger_print,
+	.init			= event_trigger_init,
+	.free			= wprobe_trigger_free,
+};
+
+static struct event_command trigger_wprobe_clear_cmd = {
+	.name			= CLEAR_WPROBE_STR,
+	.trigger_type		= ETT_EVENT_WPROBE,
+	/* This triggers after when the event is recorded. */
+	.flags			= EVENT_CMD_FL_NEEDS_REC,
+	.parse			= wprobe_trigger_cmd_parse,
+	.reg			= wprobe_register_trigger,
+	.unreg			= wprobe_unregister_trigger,
+	.set_filter		= set_trigger_filter,
+	.trigger		= wprobe_trigger,
+	.count_func		= wprobe_count_func,
+	.print			= wprobe_trigger_print,
+	.init			= event_trigger_init,
+	.free			= wprobe_trigger_free,
+};
+
+static __init int init_trigger_wprobe_cmds(void)
+{
+	int ret;
+
+	ret = register_event_command(&trigger_wprobe_set_cmd);
+	if (WARN_ON(ret < 0))
+		return ret;
+	ret = register_event_command(&trigger_wprobe_clear_cmd);
+	if (WARN_ON(ret < 0))
+		unregister_event_command(&trigger_wprobe_set_cmd);
+
+	return ret;
+}
+fs_initcall(init_trigger_wprobe_cmds);
+#endif /* CONFIG_WPROBE_TRIGGERS */
